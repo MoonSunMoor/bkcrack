@@ -39,16 +39,17 @@ MultTab::MultTab()
     // compute fibers at each bucket start and for each collected cut
     for (auto msb = std::uint32_t{}; msb < 256; ++msb)
     {
-        std::tie(multInvFibers[msb][0], multInvFiberSizes[msb][0]) = computeMultInvFiber(msb << 24);
+        auto& bucket = multInvBuckets[msb];
 
-        multInvCuts[msb].fill(1 << 24);
+        std::tie(bucket.fibers[0], bucket.sizes[0]) = computeMultInvFiber(msb << 24);
+
+        bucket.cuts.fill(1 << 24);
         const auto& cutsLow = cutsLowByMsb[msb];
         for (auto i = 0u; i < cutsLow.size(); ++i)
         {
-            assert(i < multInvCuts[msb].size());
-            multInvCuts[msb][i] = cutsLow[i];
-            std::tie(multInvFibers[msb][i + 1], multInvFiberSizes[msb][i + 1]) =
-                computeMultInvFiber(msb << 24 | cutsLow[i]);
+            assert(i < bucket.cuts.size());
+            bucket.cuts[i]                                      = cutsLow[i];
+            std::tie(bucket.fibers[i + 1], bucket.sizes[i + 1]) = computeMultInvFiber(msb << 24 | cutsLow[i]);
         }
     }
 }
