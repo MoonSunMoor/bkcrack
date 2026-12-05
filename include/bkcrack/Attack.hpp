@@ -47,17 +47,15 @@ private:
     // explore Y3 to Y7 using the known high bytes
     void exploreYlists(int i);
 
-    // filter candidate X low bytes using the Y1 constraint
+    // filter derived X-list using Y1 constraint
     void testXlist();
 
-    // reconstruct full X states, verify plaintext and report solutions
-    void verifyXlist();
+    // filter reconstructed state using remaining plaintext
+    void testSolution();
 
     const Data& data;
 
     const std::size_t index; // starting index of the used plaintext and keystream
-
-    const std::uint8_t x3PlaintextBias; // low X3 projection with zero candidate bytes
 
     std::vector<Keys>& solutions; // shared output vector of valid keys
     std::mutex&        solutionsMutex;
@@ -65,10 +63,10 @@ private:
     Progress&          progress;
 
     std::array<std::uint32_t, contiguousSize> zlist{};
-    std::array<std::uint32_t, contiguousSize> ylist{}; // the first two elements are not used
+    std::array<std::uint32_t, contiguousSize> ylist{}; // the first element is not used
     std::array<std::uint32_t, contiguousSize> xlist{}; // the first four elements are not used
 
-    std::uint32_t y1Constraint{}; // known Y1[26,32) for the current Z-list
+    std::uint8_t plaintextContributionX3_0_8;
 };
 
 /// \brief Iterate on Zi[2,32) candidates to try and find complete internal keys

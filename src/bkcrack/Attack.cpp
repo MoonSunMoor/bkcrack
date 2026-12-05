@@ -12,13 +12,13 @@ Attack::Attack(const Data& data, std::size_t index, std::vector<Keys>& solutions
                bool exhaustive, Progress& progress)
 : data{data}
 , index{index + 1 - Attack::contiguousSize}
-, x3PlaintextBias{lsb(Crc32Tab::getXi({data.plaintext[this->index + 3], data.plaintext[this->index + 4],
-                                       data.plaintext[this->index + 5], data.plaintext[this->index + 6]},
-                                      {0, 0, 0, 0}))}
 , solutions{solutions}
 , solutionsMutex{solutionsMutex}
 , exhaustive{exhaustive}
 , progress{progress}
+, plaintextContributionX3_0_8{lsb(Crc32Tab::getXi({data.plaintext[this->index + 3], data.plaintext[this->index + 4],
+                                                   data.plaintext[this->index + 5], data.plaintext[this->index + 6]},
+                                                  {0, 0, 0, 0}))}
 {
 }
 
@@ -55,8 +55,8 @@ void Attack::exploreZlists(int i)
     }
     else // the Z-list is complete so iterate over possible Y values
     {
-        // This constraint is shared by every Y candidate for the completed Z-list.
-        y1Constraint = Crc32Tab::getYi_24_32(zlist[1], zlist[0]) & mask<26, 32>;
+        // get Y1[26,32) from Z1 and Z0[2,32)
+        ylist[1] = Crc32Tab::getYi_24_32(zlist[1], zlist[0]) & mask<26, 32>;
 
         static_cast<Worker&>(*this).exploreYlists();
     }
@@ -67,7 +67,7 @@ void Attack::exploreZlists(int i)
 template void Attack::exploreZlists<AttackAvx512>(int);
 #endif
 
-void Attack::verifyXlist()
+void Attack::testSolution()
 {
     // compute X7
     for (auto i = 5; i <= 7; i++)

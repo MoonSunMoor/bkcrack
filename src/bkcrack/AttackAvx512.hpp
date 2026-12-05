@@ -7,8 +7,8 @@
 struct Avx512YContext
 {
     std::array<std::uint32_t, 6> yHigh{}; // Y2..Y7 high bytes in their original positions
-    std::uint32_t                y1Constraint{};
-    std::uint8_t                 x3PlaintextBias{};
+    std::uint32_t                y1_26_32{};
+    std::uint8_t                 plaintextContributionX3_0_8{};
 };
 
 struct Avx512Candidate
@@ -32,7 +32,7 @@ private:
 
     void exploreYlists();
     auto makeYContext() const -> Avx512YContext;
-    void verifyXlist(const Avx512Candidate& candidate);
+    void testSolution(const Avx512Candidate& candidate);
 
     // Explore Y3 to Y7 with sixteen independent lanes.
     void exploreYlists(const Avx512YContext& context);

@@ -259,10 +259,10 @@ __declspec(noinline)
         state.step<3>(current, state.child6, active, start, context);
         state.step<4>(current, state.child7, active, start, context);
 
-        const auto x3    = projectX3(state.packed, context.x3PlaintextBias);
+        const auto x3    = projectX3(state.packed, context.plaintextContributionX3_0_8);
         const auto bound = _mm512_sub_epi32(_mm512_sub_epi32(_mm512_mullo_epi32(state.root, broadcast(multInvSquared)),
                                                              _mm512_mullo_epi32(x3, broadcast(multInv))),
-                                            broadcast(multInvSquared + multInv + context.y1Constraint));
+                                            broadcast(multInvSquared + multInv + context.y1_26_32));
         auto       survivors = static_cast<__mmask16>(active & _mm512_cmple_epu32_mask(bound, broadcast(maxdiff<26>)));
         if (survivors)
         {
@@ -275,7 +275,7 @@ __declspec(noinline)
             do
             {
                 const auto lane = std::countr_zero(survivors);
-                verifyXlist(Avx512Candidate{y3[lane], y7[lane], packedX[lane]});
+                testSolution(Avx512Candidate{y3[lane], y7[lane], packedX[lane]});
                 survivors &= survivors - 1;
             } while (survivors);
         }

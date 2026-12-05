@@ -14,15 +14,15 @@ void AttackAvx512::exploreYlists()
 
 auto AttackAvx512::makeYContext() const -> Avx512YContext
 {
-    auto context            = Avx512YContext{};
-    context.y1Constraint    = y1Constraint;
-    context.x3PlaintextBias = x3PlaintextBias;
+    auto context                        = Avx512YContext{};
+    context.y1_26_32                    = ylist[1];
+    context.plaintextContributionX3_0_8 = plaintextContributionX3_0_8;
     for (auto i = std::size_t{}; i < context.yHigh.size(); ++i)
         context.yHigh[i] = ylist[i + 2] & mask<24, 32>;
     return context;
 }
 
-void AttackAvx512::verifyXlist(const Avx512Candidate& candidate)
+void AttackAvx512::testSolution(const Avx512Candidate& candidate)
 {
     // The SIMD search keeps its state in local vectors and its fixed context.
     // Only accepted candidates enter the existing verification state.
@@ -30,5 +30,5 @@ void AttackAvx512::verifyXlist(const Avx512Candidate& candidate)
     ylist[7] = candidate.y7;
     for (auto i = 4; i <= 7; ++i)
         xlist[i] = (candidate.packedX >> (8 * (i - 4))) & mask<0, 8>;
-    Attack::verifyXlist();
+    Attack::testSolution();
 }
