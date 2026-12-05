@@ -8,10 +8,10 @@
 
 namespace
 {
-auto exactProdFiber(std::uint32_t difference) -> std::vector<std::uint8_t>
+auto multInvFiber(std::uint32_t difference) -> std::vector<std::uint8_t>
 {
-    const auto& fiber = MultTab::getExactProdFiber(difference);
-    CHECK(fiber.count <= fiber.values.size());
+    const auto fiber = MultTab::getMultInvFiber(difference);
+    CHECK(fiber.size() <= 2);
 
     const auto result = std::vector<std::uint8_t>{fiber.begin(), fiber.end()};
     CHECK(std::ranges::is_sorted(result));
@@ -19,7 +19,7 @@ auto exactProdFiber(std::uint32_t difference) -> std::vector<std::uint8_t>
     return result;
 }
 
-auto referenceProdFiber(std::uint32_t difference) -> std::vector<std::uint8_t>
+auto referenceMultInvFiber(std::uint32_t difference) -> std::vector<std::uint8_t>
 {
     auto result = std::vector<std::uint8_t>{};
     for (auto x = std::uint32_t{}; x < 256; ++x)
@@ -57,7 +57,7 @@ auto referenceForwardFiber(std::uint32_t difference) -> std::vector<std::uint32_
 }
 } // namespace
 
-TEST("exact multiplication fibers across every constant interval")
+TEST("multiplicative inverse fibers across every constant interval")
 {
     // Membership changes only at the endpoints of the 256 modular intervals.
     // Include bucket boundaries to also check the lookup's high-byte partition.
@@ -76,34 +76,34 @@ TEST("exact multiplication fibers across every constant interval")
     {
         const auto begin    = points[i];
         const auto end      = points[i + 1] - 1;
-        const auto expected = referenceProdFiber(begin);
+        const auto expected = referenceMultInvFiber(begin);
         CHECK(expected.size() <= 2);
         counts[expected.size()] = true;
         for (const auto point : {begin, begin + (end - begin) / 2, end})
         {
-            CHECK(referenceProdFiber(point) == expected);
-            CHECK(exactProdFiber(point) == expected);
+            CHECK(referenceMultInvFiber(point) == expected);
+            CHECK(multInvFiber(point) == expected);
         }
     }
     CHECK(counts[0]);
     CHECK(counts[1]);
     CHECK(counts[2]);
-    CHECK(exactProdFiber(0) == referenceProdFiber(0));
-    CHECK(exactProdFiber(std::numeric_limits<std::uint32_t>::max()) ==
-          referenceProdFiber(std::numeric_limits<std::uint32_t>::max()));
+    CHECK(multInvFiber(0) == referenceMultInvFiber(0));
+    CHECK(multInvFiber(std::numeric_limits<std::uint32_t>::max()) ==
+          referenceMultInvFiber(std::numeric_limits<std::uint32_t>::max()));
 }
 
-TEST("exact multiplication fibers match exhaustive byte oracle")
+TEST("multiplicative inverse fibers match exhaustive byte oracle")
 {
     auto random = std::mt19937{20261115};
     for (auto i = 0; i < 10000; ++i)
     {
         const auto difference = static_cast<std::uint32_t>(random());
-        CHECK(exactProdFiber(difference) == referenceProdFiber(difference));
+        CHECK(multInvFiber(difference) == referenceMultInvFiber(difference));
     }
 }
 
-TEST("exact multiplication fibers preserve attack candidate order")
+TEST("multiplicative inverse fibers preserve attack candidate order")
 {
     auto random = std::mt19937{20261116};
     for (auto i = 0; i < 10000; ++i)
@@ -117,7 +117,7 @@ TEST("exact multiplication fibers preserve attack candidate order")
                  msb(x * MultTab::multInv) == (rootBucket + 1) % 256) &&
                 prod + MultTab::multInv * x - known <= maxdiff<24>)
                 root.push_back(x);
-        CHECK(exactProdFiber(maxdiff<24> + known - prod) == root);
+        CHECK(multInvFiber(maxdiff<24> + known - prod) == root);
 
         auto       inner       = std::vector<std::uint8_t>{};
         const auto innerBucket = msb(prod - known);
@@ -125,7 +125,7 @@ TEST("exact multiplication fibers preserve attack candidate order")
             if ((msb(x * MultTab::multInv) == innerBucket || msb(x * MultTab::multInv) == (innerBucket + 255) % 256) &&
                 prod - MultTab::multInv * x - known <= maxdiff<24>)
                 inner.push_back(x);
-        CHECK(exactProdFiber(prod - known) == inner);
+        CHECK(multInvFiber(prod - known) == inner);
     }
 }
 

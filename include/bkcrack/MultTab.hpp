@@ -3,29 +3,12 @@
 
 #include <bkcrack/types.hpp>
 
+#include <span>
+
 /// Lookup tables and arithmetic fibers for multiplication related computations
 class MultTab
 {
 public:
-    /// Up to two multiplication fiber candidates, in ascending order
-    struct alignas(4) ProdFiber
-    {
-        std::array<std::uint8_t, 2> values{};
-        std::uint8_t                count{};
-
-        auto begin() const -> const std::uint8_t*
-        {
-            return values.data();
-        }
-
-        auto end() const -> const std::uint8_t*
-        {
-            return values.data() + count;
-        }
-    };
-
-    static_assert(sizeof(ProdFiber) == 4);
-
     /// Two forward byte candidates and their modular residuals.
     /// Only fields whose corresponding keep flag is true describe a valid candidate.
     struct ForwardFiber
@@ -35,14 +18,14 @@ public:
         bool          keepFirst, keepSecond;
     };
 
-    /// \return an immutable range of bytes x such that
-    /// difference - x*multInv <= maxdiff<24>, modulo 2^32.
-    static auto getExactProdFiber(std::uint32_t difference) -> const ProdFiber&
+    /// \return bytes x such that (difference - x*mult^-1) <= maxdiff<24>
+    /// \note a fiber contains between 0 and 2 values, on average 1 + 2^-16
+    static auto getMultInvFiber(std::uint32_t difference) -> std::span<const std::uint8_t>
     {
-        const auto& bucket = instance.exactprodfiber[msb(difference)];
+        const auto& bucket = instance.multInvBuckets[msb(difference)];
         const auto  low    = difference & mask<0, 24>;
-        const auto  index  = (low >= bucket.cuts[0]) + (low >= bucket.cuts[1]) + (low >= bucket.cuts[2]);
-        return bucket.values[index];
+        const auto  index  = (bucket.cuts[0] <= low) + (bucket.cuts[1] <= low) + (bucket.cuts[2] <= low);
+        return std::span{bucket.fibers[index]}.first(bucket.sizes[index]);
     }
 
     /// Return byte candidates u satisfying uint32(difference - mult*u) < 2^24.
@@ -89,16 +72,18 @@ private:
     // initialize lookup tables
     MultTab();
 
-    // Each high-byte bucket has at most three low-24-bit boundaries and four exact fibers.
-    struct alignas(32) ExactProdFiber
+    // Sets of x such that (difference - x*mult^-1) <= maxdiff<24> for a given msb(difference).
+    // The bucket interval has up to three cuts, splitting the interval in up to four parts.
+    // All data needed for one lookup is stored together so that it fits in a single cache line.
+    struct alignas(32) MultInvBucket
     {
-        std::array<std::uint32_t, 3> cuts{1u << 24, 1u << 24, 1u << 24};
-        std::array<ProdFiber, 4>     values{};
+        std::array<std::uint32_t, 3>               cuts;
+        std::array<std::array<std::uint8_t, 2>, 4> fibers;
+        std::array<std::uint8_t, 4>                sizes;
     };
-    static_assert(sizeof(ExactProdFiber) == 32);
+    static_assert(sizeof(MultInvBucket) == 32);
 
-    // lookup tables
-    std::array<ExactProdFiber, 256> exactprodfiber;
+    std::array<MultInvBucket, 256> multInvBuckets;
 
     static const MultTab instance;
 };

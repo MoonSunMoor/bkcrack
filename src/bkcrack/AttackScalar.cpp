@@ -11,8 +11,7 @@ void Attack::exploreYlists()
     for (auto middle = std::uint32_t{}, prod = MultTab::multInv * y3High - MultTab::multInv; middle < 1u << 24;
          middle += 1u << 8, prod += MultTab::multInv << 8)
     {
-        const auto& fiber = MultTab::getExactProdFiber(bound - prod);
-        for (const auto low : fiber)
+        for (const auto low : MultTab::getMultInvFiber(bound - prod))
         {
             ylist[3] = y3High | middle | low;
             exploreYlists(3);

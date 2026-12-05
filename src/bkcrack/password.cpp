@@ -91,9 +91,8 @@ protected:
             const auto fy  = (y[i] - 1) * MultTab::multInv;
             const auto ffy = (fy - 1) * MultTab::multInv;
 
-            // get exactly the possible LSB(Xi) values satisfying the Y{i-2} bound
-            const auto& fiber = MultTab::getExactProdFiber(ffy - (y[i - 2] & mask<24, 32>));
-            for (const auto xi_0_8 : fiber)
+            // get possible LSB(Xi) values compatible with Y{i-2}[24,32)
+            for (const auto xi_0_8 : MultTab::getMultInvFiber(ffy - (y[i - 2] & mask<24, 32>)))
             {
                 // compute corresponding Y{i-1}
                 const auto yim1 = fy - xi_0_8;
@@ -493,8 +492,8 @@ private:
 };
 
 auto recoverPassword(const Keys& keys, const std::vector<std::uint8_t>& charset, std::size_t minLength,
-                     std::size_t maxLength, std::string& start, int jobs, bool exhaustive, Progress& progress)
-    -> std::vector<std::string>
+                     std::size_t maxLength, std::string& start, int jobs, bool exhaustive,
+                     Progress& progress) -> std::vector<std::string>
 {
     auto solutions      = std::vector<std::string>{};
     auto solutionsMutex = std::mutex{};
