@@ -47,7 +47,7 @@ void Attack::testXlist()
 {
     // Reject candidates using only low X3 before reconstructing the full X states.
     const auto x3_0_8 =
-        Crc32Tab::getXim4_0_8(lsb(xlist[4]), lsb(xlist[5]), lsb(xlist[6]), lsb(xlist[7]), x3PlaintextBias);
+        Crc32Tab::getXi_0_8(x3PlaintextBias, {lsb(xlist[4]), lsb(xlist[5]), lsb(xlist[6]), lsb(xlist[7])});
     if (((ylist[3] - 1) * MultTab::multInv - x3_0_8 - 1) * MultTab::multInv - y1Constraint > maxdiff<26>)
         return;
 

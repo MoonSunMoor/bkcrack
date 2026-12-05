@@ -92,7 +92,7 @@ TEST("low X projection basis")
         {
             auto low  = zero;
             low[byte] = value;
-            CHECK(Crc32Tab::getXim4_0_8(low[0], low[1], low[2], low[3], 0) == lsb(referenceX3(low, zero)));
+            CHECK(Crc32Tab::getXi_0_8(0, low) == lsb(referenceX3(low, zero)));
         }
 }
 
@@ -110,6 +110,8 @@ TEST("low X projection with plaintext bias")
             plaintext[byte] = static_cast<std::uint8_t>(random());
         }
         const auto bias = lsb(referenceX3(zero, plaintext));
-        CHECK(Crc32Tab::getXim4_0_8(low[0], low[1], low[2], low[3], bias) == lsb(referenceX3(low, plaintext)));
+        CHECK(bias == lsb(Crc32Tab::getXi(plaintext, zero)));
+        CHECK(Crc32Tab::getXi_0_8(bias, low) == lsb(referenceX3(low, plaintext)));
+        CHECK(Crc32Tab::getXi(plaintext, low) == referenceX3(low, plaintext));
     }
 }

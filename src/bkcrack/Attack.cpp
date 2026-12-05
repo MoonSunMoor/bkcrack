@@ -8,24 +8,13 @@
 #include "AttackAvx512.hpp"
 #endif
 
-namespace
-{
-auto getX3PlaintextBias(const Data& data, std::size_t index) -> std::uint8_t
-{
-    auto x = std::uint32_t{};
-    for (auto i = 4; i <= 6; ++i)
-        x = Crc32Tab::crc32(x, data.plaintext[index + i]) & mask<8, 32>;
-    for (auto i = 6; i >= 3; --i)
-        x = Crc32Tab::crc32inv(x, data.plaintext[index + i]);
-    return lsb(x);
-}
-} // namespace
-
 Attack::Attack(const Data& data, std::size_t index, std::vector<Keys>& solutions, std::mutex& solutionsMutex,
                bool exhaustive, Progress& progress)
 : data{data}
 , index{index + 1 - Attack::contiguousSize}
-, x3PlaintextBias{getX3PlaintextBias(data, this->index)}
+, x3PlaintextBias{lsb(Crc32Tab::getXi({data.plaintext[this->index + 3], data.plaintext[this->index + 4],
+                                       data.plaintext[this->index + 5], data.plaintext[this->index + 6]},
+                                      {0, 0, 0, 0}))}
 , solutions{solutions}
 , solutionsMutex{solutionsMutex}
 , exhaustive{exhaustive}
