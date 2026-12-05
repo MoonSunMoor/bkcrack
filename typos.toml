@@ -4,3 +4,7 @@ extend-ignore-re = [
     # password internal representation in hexadecimal
     "[0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{8}",
 ]
+
+[default.extend-identifiers]
+# C++20 <bit> function
+countr_zero = "countr_zero"
