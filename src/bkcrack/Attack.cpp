@@ -37,7 +37,7 @@ void Attack::exploreZlists(int i)
         const auto zim1_10_32 = Crc32Tab::getZim1_10_32(zlist[i]);
 
         // get Z{i-1}[2,16) values from keystream byte k{i-1} and Z{i-1}[10,16)
-        for (const auto zim1_2_16 : KeystreamTab::getZi_2_16_vector(data.keystream[index + i - 1], zim1_10_32))
+        for (const auto zim1_2_16 : KeystreamTab::getZi_2_16(data.keystream[index + i - 1], zim1_10_32))
         {
             // add Z{i-1}[2,32) to the Z-list
             zlist[i - 1] = zim1_10_32 | zim1_2_16;
@@ -70,14 +70,9 @@ template void Attack::exploreZlists<AttackAvx512>(int);
 void Attack::testSolution()
 {
     // compute X7
-    for (auto i = 5; i <= 7; i++)
-        xlist[i] = (Crc32Tab::crc32(xlist[i - 1], data.plaintext[index + i - 1]) & mask<8, 32>) // discard the LSB
-                   | lsb(xlist[i]);                                                             // set the LSB
-
-    // compute X3
-    auto x = xlist[7];
-    for (auto i = 6; i >= 3; i--)
-        x = Crc32Tab::crc32inv(x, data.plaintext[index + i]);
+    const auto p = std::array{data.plaintext[index + 3], data.plaintext[index + 4], data.plaintext[index + 5],
+                              data.plaintext[index + 6]};
+    xlist[7]     = Crc32Tab::getXip4(p, {lsb(xlist[4]), lsb(xlist[5]), lsb(xlist[6]), lsb(xlist[7])});
 
     // decipher and filter by comparing with remaining contiguous plaintext forward
     auto keysForward = Keys{xlist[7], ylist[7], zlist[7]};
@@ -92,8 +87,11 @@ void Attack::testSolution()
 
     auto indexForward = data.offset + data.plaintext.size();
 
+    // compute X3
+    const auto x3 = Crc32Tab::getXi(p, xlist[7]);
+
     // and also backward
-    auto keysBackward = Keys{x, ylist[3], zlist[3]};
+    auto keysBackward = Keys{x3, ylist[3], zlist[3]};
     for (auto p = std::reverse_iterator{data.plaintext.begin() + index + 3},
               c = std::reverse_iterator{data.ciphertext.begin() + data.offset + index + 3};
          p != data.plaintext.rend(); ++p, ++c)

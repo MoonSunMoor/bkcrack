@@ -45,11 +45,11 @@ void Attack::exploreYlists(int i)
 
 void Attack::testXlist()
 {
-    // Reject candidates using only low X3 before reconstructing the full X states.
+    // compute X3[0,8)
     const auto x3_0_8 =
         Crc32Tab::getXi_0_8(plaintextContributionX3_0_8, {lsb(xlist[4]), lsb(xlist[5]), lsb(xlist[6]), lsb(xlist[7])});
-    if (((ylist[3] - 1) * MultTab::multInv - x3_0_8 - 1) * MultTab::multInv - ylist[1] > maxdiff<26>)
-        return;
 
-    testSolution();
+    // check that X3[0,8) fits with Y1[26,32)
+    if (((ylist[3] - 1) * MultTab::multInv - x3_0_8 - 1) * MultTab::multInv - ylist[1] <= maxdiff<26>)
+        testSolution();
 }
