@@ -7,14 +7,19 @@
 
 namespace
 {
-constexpr auto mult              = MultTab::mult;
-constexpr auto multInv           = MultTab::multInv;
-constexpr auto multInvSquared    = multInv * multInv;
-constexpr auto fiberWidth        = maxdiff<24>;
-constexpr auto yRange            = 1u << 24;
-constexpr auto forwardCellWidth  = 1u << 27;
-constexpr auto forwardGridStep   = 32 * mult;
-constexpr auto forwardReciprocal = std::uint32_t{0xf07f36ab};
+constexpr auto mult             = MultTab::mult;
+constexpr auto multInv          = MultTab::multInv;
+constexpr auto multInvSquared   = multInv * multInv;
+constexpr auto fiberWidth       = maxdiff<24>;
+constexpr auto yRange           = 1u << 24;
+constexpr auto forwardCellWidth = 1u << 27;
+constexpr auto forwardGridStep  = 32 * mult;
+
+// 384 roots per chunk keeps the active ping-pong buffers around 10.7 KiB (fitting 32 KiB L1D
+// even under 2-way SMT) while sliceLimit bounds total stack allocation below 25 KiB.
+constexpr auto chunkRoots  = std::uint32_t{384};
+constexpr auto sliceLimit  = std::size_t{512};
+constexpr auto bufCapacity = 2 * sliceLimit + 16; // odd cache-line stride avoids 4 KiB L1D set aliasing
 
 // The two possible residues cover every forward byte candidate.
 static_assert(32ull * mult == (1ull << 32) + forwardGridStep);
@@ -22,10 +27,12 @@ static_assert(255ull * (mult - forwardCellWidth) + yRange - 1 < 2ull * forwardCe
 static_assert(forwardCellWidth - 31 * (mult - forwardCellWidth) > 6 * forwardGridStep);
 static_assert(forwardCellWidth < 8 * forwardGridStep);
 
-// The reciprocal is exact for every uint32 input, not just accepted candidates.
-constexpr auto forwardReciprocalError = std::uint64_t{forwardReciprocal} * forwardGridStep - (1ull << 56);
-static_assert(forwardReciprocalError < forwardGridStep);
-static_assert(std::uint64_t{mask<0, 32>} * forwardReciprocalError < (1ull << 56));
+// For offset < 2^27, forwardGridStep slightly exceeds 2^24 so offset >> 24 is quotient or quotient + 1,
+// and the signed residual bit uniquely identifies the +1 overestimate.
+static_assert(forwardGridStep > yRange && 6ull * forwardGridStep <= 7ull * yRange);
+static_assert(forwardGridStep < (1u << 31));
+static_assert(2 * chunkRoots + 16 <= bufCapacity);
+static_assert(bufCapacity % 16 == 0 && (bufCapacity / 16) % 2 == 1);
 
 // The two neighboring residues contain every byte satisfying d - multInv * u <=
 // fiberWidth.
@@ -34,6 +41,12 @@ static_assert((264 * 86) % 311 == 1);
 static_assert(2 * 311ull * fiberWidth < 3ull * (1ull << 32));
 static_assert(2 * 3796725ull * 255 < (1ull << 32));
 static_assert(310u * (311u * 18123u - 86u * 65536u) < 65536u);
+
+#ifdef _MSC_VER
+#define BKCRACK_AVX512_NOINLINE __declspec(noinline)
+#else
+#define BKCRACK_AVX512_NOINLINE __attribute__((noinline))
+#endif
 
 auto broadcast(std::uint32_t value) -> __m512i
 {
@@ -46,7 +59,7 @@ struct RootFiber
     __mmask16 keepFirst, keepSecond;
 };
 
-auto getRootFiber(__m512i difference, __mmask16 eligible) -> RootFiber
+auto getRootFiber(__m512i difference) -> RootFiber
 {
     const auto even = _mm512_mul_epu32(difference, broadcast(311));
     const auto odd  = _mm512_mul_epu32(_mm512_srli_epi64(difference, 32), broadcast(311));
@@ -67,10 +80,10 @@ auto getRootFiber(__m512i difference, __mmask16 eligible) -> RootFiber
         _mm512_sub_epi32(_mm512_mask_blend_epi32(negative, broadcast(multInv * 86), broadcast(multInv * 225)),
                          _mm512_maskz_mov_epi32(wrap, broadcast(multInv * 311)));
     const auto      residualSecond = _mm512_sub_epi32(residualFirst, correction);
-    const __mmask16 keepFirst      = _mm512_mask_cmple_epu32_mask(
-        _mm512_mask_cmplt_epu32_mask(eligible, first, broadcast(256)), residualFirst, broadcast(fiberWidth));
-    const __mmask16 keepSecond = _mm512_mask_cmple_epu32_mask(
-        _mm512_mask_cmplt_epu32_mask(eligible, second, broadcast(256)), residualSecond, broadcast(fiberWidth));
+    const __mmask16 keepFirst      = _mm512_mask_cmple_epu32_mask(_mm512_cmplt_epu32_mask(first, broadcast(256)),
+                                                                  residualFirst, broadcast(fiberWidth));
+    const __mmask16 keepSecond     = _mm512_mask_cmple_epu32_mask(_mm512_cmplt_epu32_mask(second, broadcast(256)),
+                                                                  residualSecond, broadcast(fiberWidth));
     return {first, second, keepFirst, keepSecond};
 }
 
@@ -88,11 +101,12 @@ auto getForwardFiber(__m512i difference, __mmask16 eligible) -> ForwardFiber
     const auto cell   = _mm512_srli_epi32(difference, 27);
     const auto offset = _mm512_sub_epi32(difference, _mm512_mullo_epi32(cell, broadcast(mult)));
 
-    // Exact division by forwardGridStep, with even and odd products interleaved.
-    const auto even          = _mm512_mul_epu32(offset, broadcast(forwardReciprocal));
-    const auto odd           = _mm512_mul_epu32(_mm512_srli_epi64(offset, 32), broadcast(forwardReciprocal));
-    const auto quotient      = _mm512_mask_blend_epi32(0xaaaa, _mm512_srli_epi64(even, 56), _mm512_srli_epi64(odd, 24));
-    const auto residualFirst = _mm512_sub_epi32(offset, _mm512_mullo_epi32(quotient, broadcast(forwardGridStep)));
+    // Exact branchless division by forwardGridStep for all offset < 2^27.
+    const auto qEst          = _mm512_srli_epi32(offset, 24);
+    const auto rEst          = _mm512_sub_epi32(offset, _mm512_mullo_epi32(qEst, broadcast(forwardGridStep)));
+    const auto neg           = _mm512_srai_epi32(rEst, 31);
+    const auto quotient      = _mm512_add_epi32(qEst, neg);
+    const auto residualFirst = _mm512_add_epi32(rEst, _mm512_and_si512(neg, broadcast(forwardGridStep)));
     const auto first         = _mm512_add_epi32(cell, _mm512_slli_epi32(quotient, 5));
 
     // The second residue can only yield a byte with quotient 6 or 7.
@@ -111,8 +125,7 @@ auto getForwardFiber(__m512i difference, __mmask16 eligible) -> ForwardFiber
     return {first, second, residualFirst, residualSecond, keepFirst, keepSecond};
 }
 
-// Generate the four low-X3 linear maps from CRC's bitwise definition at compile
-// time.
+// Generate the four low-X3 linear maps from CRC's bitwise definition at compile time.
 constexpr auto crc32(std::uint32_t x) -> std::uint32_t
 {
     for (auto i = 0; i < 8; ++i)
@@ -130,21 +143,27 @@ constexpr auto crc32inv(std::uint32_t x) -> std::uint32_t
     return x;
 }
 
+constexpr auto projectX3LowBytes(std::array<std::uint8_t, 4> low) -> std::uint8_t
+{
+    auto x = std::uint32_t{low[0]};
+    for (auto i = 1; i < 4; ++i)
+        x = (crc32(x) & mask<8, 32>) | low[i];
+    for (auto i = 0; i < 4; ++i)
+        x = crc32inv(x);
+    return lsb(x);
+}
+
 constexpr auto x3Matrices = []
 {
     auto matrices = std::array<std::uint64_t, 4>{};
     for (auto byte = 0; byte < 4; ++byte)
         for (auto bit = 0; bit < 8; ++bit)
         {
-            auto low  = std::array<std::uint8_t, 4>{};
-            low[byte] = 1u << bit;
-            auto x    = std::uint32_t{low[0]};
-            for (auto i = 1; i < 4; ++i)
-                x = (crc32(x) & mask<8, 32>) | low[i];
-            for (auto i = 0; i < 4; ++i)
-                x = crc32inv(x);
+            auto low       = std::array<std::uint8_t, 4>{};
+            low[byte]      = 1u << bit;
+            const auto out = projectX3LowBytes(low);
             for (auto row = 0; row < 8; ++row)
-                matrices[byte] |= std::uint64_t{(x >> row) & 1} << ((7 - row) * 8 + bit);
+                matrices[byte] |= std::uint64_t{(out >> row) & 1u} << ((7 - row) * 8 + bit);
         }
     return matrices;
 }();
@@ -161,123 +180,225 @@ auto projectX3(__m512i packed, std::uint8_t bias) -> __m512i
     return _mm512_and_si512(_mm512_xor_si512(low, broadcast(bias)), broadcast(255));
 }
 
-// Bits 0..4 indicate a pending alternative at the Y3 root or one of Y4..Y7.
-// Resume the deepest alternative before fetching the lane's next stride-16 root guess.
-struct SearchState
+auto laneMask(std::size_t remaining) -> __mmask16
 {
-    __m512i next             = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    __m512i pending          = _mm512_setzero_si512();
-    __m512i root             = _mm512_setzero_si512(); // Y3 for the current root
-    __m512i rootAlternative  = _mm512_setzero_si512();
-    __m512i packed           = _mm512_setzero_si512();
-    __m512i alternativeBytes = _mm512_setzero_si512();
-    __m512i child4 = _mm512_setzero_si512(), child5 = _mm512_setzero_si512();
-    __m512i child6 = _mm512_setzero_si512(), child7 = _mm512_setzero_si512();
+    return remaining >= 16 ? __mmask16{0xffff} : static_cast<__mmask16>((1u << remaining) - 1);
+}
 
-    // Depths 1..4 generate Y4..Y7 and the corresponding low X bytes.
-    template <int Depth>
-    void step(__m512i& current, __m512i& alternative, __mmask16& active, __m512i start, const Avx512YContext& context)
+// SoA ping-pong buffer holding active candidates for one BFS depth.
+// At depth 0 (roots), only y3[0..count) is populated.
+struct CandidateBuffer
+{
+    alignas(64) std::uint32_t y3[bufCapacity];
+    alignas(64) std::uint32_t y[bufCapacity];
+    alignas(64) std::uint32_t packed[bufCapacity];
+    std::size_t count = 0;
+
+    void pushRoots(__mmask16 mask, __m512i roots)
     {
-        static_assert(Depth >= 1 && Depth <= 4);
-        constexpr auto  shift         = 8 * (Depth - 1);
-        constexpr auto  bit           = 1u << Depth;
-        const __mmask16 fresh         = _mm512_mask_cmplt_epu32_mask(active, start, broadcast(Depth));
-        const __mmask16 resume        = _mm512_mask_cmpeq_epi32_mask(active, start, broadcast(Depth));
-        const __mmask16 participating = fresh | resume;
-        const auto      base          = _mm512_add_epi32(_mm512_mullo_epi32(current, broadcast(mult)), broadcast(1));
-        const auto      upper         = broadcast(context.yHigh[Depth + 1] + (yRange - 1));
-        const auto      fiber         = getForwardFiber(_mm512_sub_epi32(upper, base), fresh);
-        const __mmask16 keepFirst     = fiber.keepFirst;
-        const __mmask16 keepSecond    = fiber.keepSecond;
-        const __mmask16 both          = keepFirst & keepSecond;
-        const __mmask16 accepted      = keepFirst | keepSecond | resume;
-        const auto      u =
-            _mm512_mask_blend_epi32(resume, _mm512_mask_blend_epi32(keepFirst, fiber.second, fiber.first),
-                                    _mm512_and_si512(_mm512_srli_epi32(alternativeBytes, shift), broadcast(255)));
-        const auto residual = _mm512_mask_blend_epi32(keepFirst, fiber.residualSecond, fiber.residualFirst);
-        const auto child    = _mm512_mask_blend_epi32(resume, _mm512_sub_epi32(upper, residual), alternative);
-        pending             = _mm512_mask_blend_epi32(participating, pending,
-                                                      _mm512_or_si512(_mm512_andnot_si512(broadcast(bit), pending),
-                                                                      _mm512_maskz_mov_epi32(both, broadcast(bit))));
-        alternative         = _mm512_mask_blend_epi32(both, alternative, _mm512_sub_epi32(upper, fiber.residualSecond));
-        const auto byteMask = broadcast(255u << shift);
-        alternativeBytes    = _mm512_mask_blend_epi32(
-            both, alternativeBytes,
-            _mm512_or_si512(_mm512_andnot_si512(byteMask, alternativeBytes), _mm512_slli_epi32(fiber.second, shift)));
-        packed = _mm512_mask_blend_epi32(
-            accepted, packed, _mm512_or_si512(_mm512_andnot_si512(byteMask, packed), _mm512_slli_epi32(u, shift)));
-        current = _mm512_mask_blend_epi32(accepted, current, child);
-        active  = (active & ~participating) | accepted;
+        if (!mask)
+            return;
+        _mm512_storeu_si512(y3 + count, _mm512_maskz_compress_epi32(mask, roots));
+        count += std::popcount(mask);
+    }
+
+    void push(__mmask16 mask, __m512i vY3, __m512i vY, __m512i vPacked)
+    {
+        if (!mask)
+            return;
+        _mm512_storeu_si512(y3 + count, _mm512_maskz_compress_epi32(mask, vY3));
+        _mm512_storeu_si512(y + count, _mm512_maskz_compress_epi32(mask, vY));
+        _mm512_storeu_si512(packed + count, _mm512_maskz_compress_epi32(mask, vPacked));
+        count += std::popcount(mask);
     }
 };
+
+// Cold scalar fallback used only when a depth exceeds sliceLimit candidates,
+// keeping the stack footprint bounded under arbitrary adversarial branching.
+template <class Verify>
+void exploreExcessNode(int depth, std::uint32_t y3, std::uint32_t y, std::uint32_t packed,
+                       const Avx512YContext& context, Verify& verify)
+{
+    if (depth == 4)
+    {
+        const auto low = std::array<std::uint8_t, 4>{
+            static_cast<std::uint8_t>(packed),
+            static_cast<std::uint8_t>(packed >> 8),
+            static_cast<std::uint8_t>(packed >> 16),
+            static_cast<std::uint8_t>(packed >> 24),
+        };
+        const auto x3    = static_cast<std::uint8_t>(projectX3LowBytes(low) ^ context.x3PlaintextBias);
+        const auto bound = y3 * multInvSquared - x3 * multInv - (multInvSquared + multInv + context.y1Constraint);
+        if (bound <= maxdiff<26>)
+            verify(Avx512Candidate{y3, y, packed});
+        return;
+    }
+
+    const auto nextDepth = depth + 1;
+    const auto shift     = 8 * (nextDepth - 1);
+    const auto upper     = context.yHigh[nextDepth + 1] + (yRange - 1);
+    const auto fiber     = MultTab::getForwardFiber(upper - (mult * y + 1));
+    if (fiber.keepFirst)
+        exploreExcessNode(nextDepth, y3, upper - fiber.residualFirst, packed | (fiber.first << shift), context, verify);
+    if (fiber.keepSecond)
+        exploreExcessNode(nextDepth, y3, upper - fiber.residualSecond, packed | (fiber.second << shift), context,
+                          verify);
+}
+
+template <int Depth, class Verify>
+BKCRACK_AVX512_NOINLINE void drainExcess(const CandidateBuffer& buf, const Avx512YContext& context, Verify verify)
+{
+    for (auto i = sliceLimit; i < buf.count; ++i)
+    {
+        if constexpr (Depth == 0)
+            exploreExcessNode(0, buf.y3[i], buf.y3[i], 0, context, verify);
+        else
+            exploreExcessNode(Depth, buf.y3[i], buf.y[i], buf.packed[i], context, verify);
+    }
+}
+
+template <int Depth, class Verify>
+void clampToSlice(CandidateBuffer& buf, const Avx512YContext& context, Verify verify)
+{
+    if (buf.count > sliceLimit) [[unlikely]]
+    {
+        drainExcess<Depth>(buf, context, verify);
+        buf.count = sliceLimit;
+    }
+}
+
+void generateRoots(CandidateBuffer& out, __m512i& base, __m512i& diff, std::uint32_t chunkLen)
+{
+    const auto baseStep = broadcast(16u << 8);
+    const auto diffStep = broadcast(16u * 256u * multInv);
+
+    out.count = 0;
+    for (std::uint32_t k = 0; k < chunkLen; k += 16)
+    {
+        const auto fiber = getRootFiber(diff);
+        out.pushRoots(fiber.keepFirst, _mm512_or_si512(base, fiber.first));
+        out.pushRoots(fiber.keepSecond, _mm512_or_si512(base, fiber.second));
+        base = _mm512_add_epi32(base, baseStep);
+        diff = _mm512_sub_epi32(diff, diffStep);
+    }
+}
+
+// Expand depth (Depth - 1) candidates in `in` into depth `Depth` candidates in `out`.
+template <int Depth>
+void runForwardStage(const CandidateBuffer& in, CandidateBuffer& out, __m512i upper)
+{
+    static_assert(Depth >= 1 && Depth <= 4);
+    constexpr auto shift = 8 * (Depth - 1);
+
+    out.count = 0;
+    for (std::size_t i = 0; i < in.count; i += 16)
+    {
+        const auto active = laneMask(in.count - i);
+        const auto vY3    = _mm512_loadu_si512(in.y3 + i);
+        const auto vY     = [&]
+        {
+            if constexpr (Depth == 1)
+                return vY3;
+            else
+                return _mm512_loadu_si512(in.y + i);
+        }();
+        const auto base  = _mm512_add_epi32(_mm512_mullo_epi32(vY, broadcast(mult)), broadcast(1));
+        const auto fiber = getForwardFiber(_mm512_sub_epi32(upper, base), active);
+
+        const auto primaryMask = static_cast<__mmask16>(fiber.keepFirst | fiber.keepSecond);
+        const auto primaryByte = _mm512_mask_blend_epi32(fiber.keepFirst, fiber.second, fiber.first);
+        const auto primaryResidual =
+            _mm512_mask_blend_epi32(fiber.keepFirst, fiber.residualSecond, fiber.residualFirst);
+        const auto primaryY = _mm512_sub_epi32(upper, primaryResidual);
+
+        const auto secondaryMask = static_cast<__mmask16>(fiber.keepFirst & fiber.keepSecond);
+        const auto secondaryY    = _mm512_sub_epi32(upper, fiber.residualSecond);
+
+        if constexpr (Depth == 1)
+        {
+            out.push(primaryMask, vY3, primaryY, primaryByte);
+            out.push(secondaryMask, vY3, secondaryY, fiber.second);
+        }
+        else
+        {
+            const auto vPacked = _mm512_loadu_si512(in.packed + i);
+            out.push(primaryMask, vY3, primaryY, _mm512_or_si512(vPacked, _mm512_slli_epi32(primaryByte, shift)));
+            out.push(secondaryMask, vY3, secondaryY, _mm512_or_si512(vPacked, _mm512_slli_epi32(fiber.second, shift)));
+        }
+    }
+}
+
+template <class Verify>
+void evaluateLeaves(const CandidateBuffer& leaves, const Avx512YContext& context, __m512i y1Bias, Verify verify)
+{
+    for (std::size_t i = 0; i < leaves.count; i += 16)
+    {
+        const auto active    = laneMask(leaves.count - i);
+        const auto vY3       = _mm512_loadu_si512(leaves.y3 + i);
+        const auto vY7       = _mm512_loadu_si512(leaves.y + i);
+        const auto vPacked   = _mm512_loadu_si512(leaves.packed + i);
+        const auto x3        = projectX3(vPacked, context.x3PlaintextBias);
+        const auto bound     = _mm512_sub_epi32(_mm512_sub_epi32(_mm512_mullo_epi32(vY3, broadcast(multInvSquared)),
+                                                                 _mm512_mullo_epi32(x3, broadcast(multInv))),
+                                                y1Bias);
+        auto       survivors = static_cast<__mmask16>(active & _mm512_cmple_epu32_mask(bound, broadcast(maxdiff<26>)));
+        if (survivors)
+        {
+            alignas(64) auto y3Arr     = std::array<std::uint32_t, 16>{};
+            alignas(64) auto y7Arr     = std::array<std::uint32_t, 16>{};
+            alignas(64) auto packedArr = std::array<std::uint32_t, 16>{};
+            _mm512_store_si512(y3Arr.data(), vY3);
+            _mm512_store_si512(y7Arr.data(), vY7);
+            _mm512_store_si512(packedArr.data(), vPacked);
+            do
+            {
+                const auto lane = std::countr_zero(survivors);
+                verify(Avx512Candidate{y3Arr[lane], y7Arr[lane], packedArr[lane]});
+                survivors &= survivors - 1;
+            } while (survivors);
+        }
+    }
+}
 } // namespace
 
 // Preserve the runtime dispatch boundary when MSVC link-time optimization is enabled.
 #ifdef _MSC_VER
 __declspec(noinline)
 #endif
-    void AttackAvx512::exploreYlists(const Avx512YContext& context)
+void AttackAvx512::exploreYlists(const Avx512YContext& context)
 {
-    auto state = SearchState{};
-    // Enumerate Y3 roots consistent with the known Y2 high byte.
-    const auto rootHigh  = broadcast(context.yHigh[1]);
-    const auto rootBound = broadcast(fiberWidth + context.yHigh[0]);
-    while (true)
+    CandidateBuffer bufA;
+    CandidateBuffer bufB;
+
+    const auto verify = [this](const Avx512Candidate& candidate) { verifyXlist(candidate); };
+    const auto upper4 = broadcast(context.yHigh[2] + (yRange - 1));
+    const auto upper5 = broadcast(context.yHigh[3] + (yRange - 1));
+    const auto upper6 = broadcast(context.yHigh[4] + (yRange - 1));
+    const auto upper7 = broadcast(context.yHigh[5] + (yRange - 1));
+    const auto y1Bias = broadcast(multInvSquared + multInv + context.y1Constraint);
+
+    const auto lanes = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    const auto diff0 = (fiberWidth + context.yHigh[0]) - (context.yHigh[1] - 1) * multInv;
+    auto       base  = _mm512_add_epi32(broadcast(context.yHigh[1]), _mm512_slli_epi32(lanes, 8));
+    auto       diff  = _mm512_sub_epi32(broadcast(diff0), _mm512_mullo_epi32(lanes, broadcast(256u * multInv)));
+
+    for (std::uint32_t chunk = 0; chunk < 65536; chunk += chunkRoots)
     {
-        const auto      pending = _mm512_test_epi32_mask(state.pending, state.pending);
-        const __mmask16 fetch =
-            _mm512_mask_cmplt_epu32_mask(static_cast<__mmask16>(~pending), state.next, broadcast(65536));
-        auto active = static_cast<__mmask16>(pending | fetch);
-        if (!active)
-            break;
+        const auto chunkLen = (65536u - chunk < chunkRoots) ? (65536u - chunk) : chunkRoots;
 
-        auto start                 = _mm512_sub_epi32(broadcast(31), _mm512_lzcnt_epi32(state.pending));
-        start                      = _mm512_maskz_mov_epi32(pending, start);
-        const __mmask16 resumeRoot = _mm512_mask_cmpeq_epi32_mask(pending, start, _mm512_setzero_si512());
-        const __mmask16 rootWork   = fetch | resumeRoot;
-        const auto      base       = _mm512_or_si512(rootHigh, _mm512_slli_epi32(state.next, 8));
-        state.next                 = _mm512_mask_add_epi32(state.next, fetch, state.next, broadcast(16));
-        const auto fiber           = getRootFiber(
-            _mm512_sub_epi32(rootBound, _mm512_mullo_epi32(_mm512_sub_epi32(base, broadcast(1)), broadcast(multInv))),
-            fetch);
-        const __mmask16 keepFirst  = fiber.keepFirst;
-        const __mmask16 keepSecond = fiber.keepSecond;
-        const __mmask16 both       = keepFirst & keepSecond;
-        const __mmask16 accepted   = keepFirst | keepSecond | resumeRoot;
-        const auto generated = _mm512_or_si512(base, _mm512_mask_blend_epi32(keepFirst, fiber.second, fiber.first));
-        state.root           = _mm512_mask_blend_epi32(accepted, state.root,
-                                                       _mm512_mask_blend_epi32(resumeRoot, generated, state.rootAlternative));
-        state.rootAlternative =
-            _mm512_mask_blend_epi32(both, state.rootAlternative, _mm512_or_si512(base, fiber.second));
-        state.pending = _mm512_mask_blend_epi32(rootWork, state.pending, _mm512_maskz_mov_epi32(both, broadcast(1)));
-        state.packed  = _mm512_mask_mov_epi32(state.packed, accepted, _mm512_setzero_si512());
-        active        = (active & ~rootWork) | accepted;
+        generateRoots(bufB, base, diff, chunkLen);
+        clampToSlice<0>(bufB, context, verify);
 
-        auto current = state.root;
-        state.step<1>(current, state.child4, active, start, context);
-        state.step<2>(current, state.child5, active, start, context);
-        state.step<3>(current, state.child6, active, start, context);
-        state.step<4>(current, state.child7, active, start, context);
+        runForwardStage<1>(bufB, bufA, upper4);
+        clampToSlice<1>(bufA, context, verify);
 
-        const auto x3    = projectX3(state.packed, context.x3PlaintextBias);
-        const auto bound = _mm512_sub_epi32(_mm512_sub_epi32(_mm512_mullo_epi32(state.root, broadcast(multInvSquared)),
-                                                             _mm512_mullo_epi32(x3, broadcast(multInv))),
-                                            broadcast(multInvSquared + multInv + context.y1Constraint));
-        auto       survivors = static_cast<__mmask16>(active & _mm512_cmple_epu32_mask(bound, broadcast(maxdiff<26>)));
-        if (survivors)
-        {
-            alignas(64) auto y3      = std::array<std::uint32_t, 16>{};
-            alignas(64) auto y7      = std::array<std::uint32_t, 16>{};
-            alignas(64) auto packedX = std::array<std::uint32_t, 16>{};
-            _mm512_store_si512(y3.data(), state.root);
-            _mm512_store_si512(y7.data(), current);
-            _mm512_store_si512(packedX.data(), state.packed);
-            do
-            {
-                const auto lane = std::countr_zero(survivors);
-                verifyXlist(Avx512Candidate{y3[lane], y7[lane], packedX[lane]});
-                survivors &= survivors - 1;
-            } while (survivors);
-        }
+        runForwardStage<2>(bufA, bufB, upper5);
+        clampToSlice<2>(bufB, context, verify);
+
+        runForwardStage<3>(bufB, bufA, upper6);
+        clampToSlice<3>(bufA, context, verify);
+
+        runForwardStage<4>(bufA, bufB, upper7);
+        evaluateLeaves(bufB, context, y1Bias, verify);
     }
 }
